@@ -1,0 +1,773 @@
+-- EGG FINDER ULTIMATE (نسخة الجوال: الصق هذا الملف كاملاً في Delta وشغّله)
+local SRC = [==[
+--[[
+    EGG FINDER ULTIMATE — TOP 10 SERVER SCANNER
+    Executor: Delta (needs: request/http_request, writefile/readfile, queue_on_teleport)
+
+    تشغيل:
+      1) احفظ هذا الملف داخل مجلد workspace الخاص بـ Delta باسم:  EggFinder.lua
+      2) نفّذ:  loadstring(readfile("EggFinder.lua"))()
+
+    مهم (قيود حقيقية):
+      - Roblox لا تعطي أي API يعرض بيض/أسعار سيرفر آخر. المتاح من الـ API: Server ID + عدد اللاعبين فقط.
+      - بيانات البيض تُقرأ فقط من السيرفر الذي أنت داخله. لذلك وضع HOP SCAN ينتقل بين السيرفرات،
+        يقرأ البيض في كل واحد، ويحفظ النتيجة في ملف، ومنها يُبنى ترتيب Top 10.
+      - السيرفرات التي لم تُفحص لا تظهر في الترتيب (لا توجد أي قيم وهمية).
+      - أسماء/مسارات البيض داخل اللعبة غير معروفة لي، عدّل CONFIG إن لم يلتقطها الكشف التلقائي.
+]]
+
+----------------------------------------------------------------
+-- SERVICES
+----------------------------------------------------------------
+local Players         = game:GetService("Players")
+local HttpService     = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+local UIS             = game:GetService("UserInputService")
+local CoreGui         = game:GetService("CoreGui")
+local LP              = Players.LocalPlayer
+
+----------------------------------------------------------------
+-- CONFIG
+----------------------------------------------------------------
+local CONFIG = {
+    SCRIPT_FILE   = "EggFinder.lua",        -- اسم هذا الملف (لإعادة التشغيل بعد الانتقال)
+    DATA_FILE     = "EggFinder_data.json",  -- ملف حفظ النتائج
+    SCAN_SECONDS  = 5,                      -- مدة البحث
+    WAIT_SECONDS  = 10,                     -- الانتظار بين عمليات البحث
+    TOP_N         = 10,
+    RECORD_MAX_AGE = 1800,                  -- ثواني؛ نتائج أقدم من هذا تُهمل (البيض يتغير)
+    HOP_SETTLE    = 8,                      -- انتظار تحميل السيرفر قبل قراءة البيض
+    HOP_RETRIES   = 5,
+    EGG_NAME_PATTERN = "egg",               -- نمط اسم البيض (غير حساس لحالة الأحرف)
+    VALUE_KEYS    = { "price", "cost", "value", "worth" }, -- أسماء Attribute/Value لقيمة البيضة
+}
+
+----------------------------------------------------------------
+-- ENV CHECKS
+----------------------------------------------------------------
+local httpRequest = (syn and syn.request) or http_request or request or (fluxus and fluxus.request)
+local hasFS   = (typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function")
+local hasQTP  = (typeof(queue_on_teleport) == "function")
+
+-- منع تشغيل نسختين
+if getgenv then
+    local g = getgenv()
+    if g.EggFinderUltimate and g.EggFinderUltimate.Destroy then
+        pcall(g.EggFinderUltimate.Destroy)
+    end
+end
+
+----------------------------------------------------------------
+-- STATE & STORAGE
+----------------------------------------------------------------
+local state = {
+    auto = false,     -- بحث تلقائي (5s / 10s)
+    fetching = false, -- قفل: عملية بحث واحدة فقط
+    hop = false,      -- وضع HOP SCAN
+    servers = {},     -- آخر قائمة من الـ API { [id] = {id, playing, maxPlayers} }
+    destroyed = false,
+}
+
+local data = { records = {}, visited = {}, hop = false }
+
+local function saveData()
+    if not hasFS then return end
+    data.hop = state.hop
+    pcall(function() writefile(CONFIG.DATA_FILE, HttpService:JSONEncode(data)) end)
+end
+
+local function loadData()
+    if not hasFS or not isfile(CONFIG.DATA_FILE) then return end
+    local ok, decoded = pcall(function() return HttpService:JSONDecode(readfile(CONFIG.DATA_FILE)) end)
+    if ok and type(decoded) == "table" then
+        data.records = decoded.records or {}
+        data.visited = decoded.visited or {}
+        data.hop = decoded.hop == true
+    end
+end
+
+----------------------------------------------------------------
+-- UTILS
+----------------------------------------------------------------
+local SUFFIX = { k = 1e3, m = 1e6, b = 1e9, t = 1e12, qa = 1e15, qi = 1e18 }
+
+local function parseNumber(v)
+    if typeof(v) == "number" then return v end
+    if typeof(v) ~= "string" then return nil end
+    local s = v:gsub(",", "")
+    local num, suf = s:match("([%d%.]+)%s*(%a*)")
+    num = tonumber(num)
+    if not num then return nil end
+    local mult = SUFFIX[(suf or ""):lower()] or 1
+    return num * mult
+end
+
+local function formatNumber(n)
+    if not n then return "-" end
+    local units = { { 1e18, "Qi" }, { 1e15, "Qa" }, { 1e12, "T" }, { 1e9, "B" }, { 1e6, "M" }, { 1e3, "K" } }
+    for _, u in ipairs(units) do
+        if n >= u[1] then return string.format("%.2f%s", n / u[1], u[2]) end
+    end
+    return tostring(math.floor(n))
+end
+
+local function matchesKey(name)
+    name = name:lower()
+    for _, k in ipairs(CONFIG.VALUE_KEYS) do
+        if name:find(k, 1, true) then return true end
+    end
+    return false
+end
+
+----------------------------------------------------------------
+-- LOCAL EGG SCANNER (السيرفر الحالي فقط)
+----------------------------------------------------------------
+local function readEggValue(inst)
+    for _, k in ipairs(CONFIG.VALUE_KEYS) do
+        for attrName, attrVal in pairs(inst:GetAttributes()) do
+            if attrName:lower():find(k, 1, true) then
+                local n = parseNumber(attrVal)
+                if n then return n end
+            end
+        end
+    end
+    for _, c in ipairs(inst:GetDescendants()) do
+        if (c:IsA("NumberValue") or c:IsA("IntValue") or c:IsA("StringValue")) and matchesKey(c.Name) then
+            local n = parseNumber(c.Value)
+            if n then return n end
+        end
+    end
+    for _, d in ipairs(inst:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Text:find("%$") then
+            local txt = d.Text:match("%$%s*([%d%.,]+%s*%a*)")
+            local n = parseNumber(txt)
+            if n then return n end
+        end
+    end
+    return nil
+end
+
+local function stripRich(s) return (s:gsub("<[^>]+>", "")) end
+
+-- مسح ثانٍ: لوحات BillboardGui/SurfaceGui التي تكتب اسم البيضة وسعرها كنص
+local function scanTextEggs()
+    local best, bestName, found, c = nil, nil, 0, 0
+    for _, d in ipairs(workspace:GetDescendants()) do
+        c += 1
+        if c % 400 == 0 then task.wait() end
+        if d:IsA("TextLabel") or d:IsA("TextButton") then
+            local txt = stripRich(d.Text or "")
+            if txt:lower():find(CONFIG.EGG_NAME_PATTERN, 1, true) then
+                local val = parseNumber(txt:match("%$%s*([%d%.,]+%s*%a*)"))
+                if not val then
+                    local root = d:FindFirstAncestorWhichIsA("BillboardGui") or d:FindFirstAncestorWhichIsA("SurfaceGui") or d.Parent
+                    if root then
+                        for _, o in ipairs(root:GetDescendants()) do
+                            if o ~= d and (o:IsA("TextLabel") or o:IsA("TextButton")) then
+                                local v = parseNumber(stripRich(o.Text or ""):match("%$%s*([%d%.,]+%s*%a*)"))
+                                if v then val = v break end
+                            end
+                        end
+                    end
+                end
+                if val then
+                    found += 1
+                    if not best or val > best then
+                        local nm = (txt:gsub("%s*%$.*", "")):sub(1, 40)
+                        best, bestName = val, (nm ~= "" and nm or "Egg")
+                    end
+                end
+            end
+        end
+    end
+    return bestName, best, found
+end
+
+-- مسح ثالث: لوحات الدخل مثل "$356.59B/s" فوق البيض/الحيوانات، مع الاسم من نفس اللوحة
+local function scanIncomeLabels()
+    local best, bestName, found, c = nil, nil, 0, 0
+    for _, d in ipairs(workspace:GetDescendants()) do
+        c += 1
+        if c % 400 == 0 then task.wait() end
+        if d:IsA("TextLabel") then
+            local txt = stripRich(d.Text or "")
+            local val = parseNumber(txt:match("([%d%.,]+%s*%a*)%s*/%s*[sS]%f[%A]"))
+            if val and val > 0 then
+                found += 1
+                if not best or val > best then
+                    local nm
+                    local root = d:FindFirstAncestorWhichIsA("BillboardGui") or d:FindFirstAncestorWhichIsA("SurfaceGui") or d.Parent
+                    if root then
+                        for _, o in ipairs(root:GetDescendants()) do
+                            if o ~= d and o:IsA("TextLabel") then
+                                local t = stripRich(o.Text or "")
+                                if #t >= 3 and t:find("%a") and not t:find("[/%$]")
+                                    and not t:match("^[%d%s%.,:]+%a?$") and not t:match("^%d+%s*[hmsd]") then
+                                    nm = t
+                                    break
+                                end
+                            end
+                        end
+                    end
+                    best, bestName = val, (nm or "Pet"):sub(1, 40)
+                end
+            end
+        end
+    end
+    return bestName, best, found
+end
+
+-- يرجع: eggName, eggValue, countFound, unit  (أو nil إن لم يجد قيمة)
+local function scanLocalEggs()
+    local best, bestName, found = nil, nil, 0
+    local seen = {}
+    local counter = 0
+    for _, d in ipairs(workspace:GetDescendants()) do
+        counter += 1
+        if counter % 400 == 0 then task.wait() end -- لا نجمّد اللعبة
+        if (d:IsA("Model") or d:IsA("BasePart") or d:IsA("Tool"))
+            and d.Name:lower():find(CONFIG.EGG_NAME_PATTERN, 1, true) then
+            local skip, p = false, d.Parent
+            while p and p ~= workspace do
+                if seen[p] then skip = true break end
+                p = p.Parent
+            end
+            if not skip then
+                seen[d] = true
+                local val = readEggValue(d)
+                if val then
+                    found += 1
+                    if not best or val > best then best, bestName = val, d.Name end
+                end
+            end
+        end
+    end
+    local tn, tv, tc = scanTextEggs()
+    if tv and (not best or tv > best) then best, bestName = tv, tn end
+    found += tc
+    -- لوحات $/s لها الأولوية (نفس مقياس الأداة التي تعرض أغلى حيوان)
+    local inn, inv, inc = scanIncomeLabels()
+    if inv then
+        return inn, inv, inc, "/s"
+    end
+    return bestName, best, found, ""
+end
+
+local function recordCurrentServer()
+    local id = game.JobId
+    if id == "" then return nil, "JobId فارغ (Studio؟)" end
+    local name, value, count, unit = scanLocalEggs()
+    if not value then
+        return nil, "لم أجد بيضاً بقيمة مقروءة في هذا السيرفر (عدّل CONFIG)"
+    end
+    data.records[id] = {
+        name = name, value = value, eggs = count, unit = unit,
+        players = #Players:GetPlayers(), max = Players.MaxPlayers, t = os.time(),
+    }
+    data.visited[id] = os.time()
+    saveData()
+    return data.records[id]
+end
+
+----------------------------------------------------------------
+-- SERVER LIST (Roblox public API)
+----------------------------------------------------------------
+local function httpGetJson(url)
+    if not httpRequest then return nil, "executor لا يدعم request" end
+    local ok, res = pcall(httpRequest, { Url = url, Method = "GET" })
+    if not ok or not res then return nil, "فشل الطلب" end
+    if res.StatusCode == 429 then return nil, "RATE_LIMIT" end
+    if res.StatusCode ~= 200 then return nil, "HTTP " .. tostring(res.StatusCode) end
+    local ok2, decoded = pcall(function() return HttpService:JSONDecode(res.Body) end)
+    if not ok2 then return nil, "JSON غير صالح" end
+    return decoded
+end
+
+-- يجلب صفحات الخوادم لحد deadline (ثواني). يرجع عدد الخوادم، أو nil + سبب
+local function fetchServers(seconds)
+    local deadline = os.clock() + seconds
+    local cursor, fresh, err = "", {}, nil
+    repeat
+        local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&excludeFullGames=true&limit=100%s")
+            :format(game.PlaceId, cursor ~= "" and ("&cursor=" .. cursor) or "")
+        local body, e = httpGetJson(url)
+        if not body then err = e break end
+        for _, s in ipairs(body.data or {}) do
+            fresh[s.id] = { id = s.id, playing = s.playing, maxPlayers = s.maxPlayers }
+        end
+        cursor = body.nextPageCursor or ""
+        if cursor ~= "" then task.wait(0.4) end -- تخفيف الطلبات
+    until cursor == "" or os.clock() >= deadline
+    local n = 0
+    for _ in pairs(fresh) do n += 1 end
+    if n > 0 then state.servers = fresh end
+    return n, err
+end
+
+----------------------------------------------------------------
+-- RANKING
+----------------------------------------------------------------
+local function buildTop()
+    local list, now = {}, os.time()
+    for id, rec in pairs(data.records) do
+        if now - rec.t <= CONFIG.RECORD_MAX_AGE then
+            local live = state.servers[id]
+            -- إن كان السيرفر غير موجود في آخر قائمة API ولست فيه، فغالباً أُغلق
+            local full = live and (live.playing or 0) >= (live.maxPlayers or 0)
+            if not full and (live or id == game.JobId or next(state.servers) == nil) then
+                list[#list + 1] = {
+                    id = id, name = rec.name, value = rec.value, unit = rec.unit, age = now - rec.t,
+                    players = live and live.playing or rec.players,
+                    max = live and live.maxPlayers or rec.max,
+                }
+            end
+        end
+    end
+    -- سيرفرات جُلبت من الـ API لكن لم يُفحص بيضها: تظهر في الآخر بدون قيمة (لا قيم وهمية)
+    local have = {}
+    for _, e in ipairs(list) do have[e.id] = true end
+    for id, s in pairs(state.servers) do
+        if not have[id] and id ~= game.JobId and (s.playing or 0) < (s.maxPlayers or 0) then
+            list[#list + 1] = { id = id, players = s.playing, max = s.maxPlayers }
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.value and b.value then return a.value > b.value end
+        if a.value ~= nil then return true end
+        if b.value ~= nil then return false end
+        return (a.players or 0) > (b.players or 0)
+    end)
+    local top = {}
+    for i = 1, math.min(CONFIG.TOP_N, #list) do top[i] = list[i] end
+    return top
+end
+
+----------------------------------------------------------------
+-- GUI
+----------------------------------------------------------------
+local GOLD, DARK, DARK2 = Color3.fromRGB(255, 200, 60), Color3.fromRGB(14, 14, 14), Color3.fromRGB(26, 26, 26)
+
+local function new(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+
+local gui = new("ScreenGui", { Name = "EggFinderUltimate", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling })
+do
+    local ok = pcall(function() gui.Parent = (gethui and gethui()) or CoreGui end)
+    if not ok or not gui.Parent then gui.Parent = LP:WaitForChild("PlayerGui") end
+end
+
+local main = new("Frame", {
+    Size = UDim2.fromOffset(470, 470), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+    BackgroundColor3 = DARK, BorderSizePixel = 0,
+}, gui)
+new("UIScale", { Scale = 0.72 }, main) -- غيّر الرقم لتكبير/تصغير الواجهة
+new("UICorner", { CornerRadius = UDim.new(0, 10) }, main)
+new("UIStroke", { Color = GOLD, Thickness = 1.5 }, main)
+
+local titleBar = new("Frame", { Size = UDim2.new(1, 0, 0, 38), BackgroundColor3 = DARK2, BorderSizePixel = 0 }, main)
+new("UICorner", { CornerRadius = UDim.new(0, 10) }, titleBar)
+new("TextLabel", {
+    Size = UDim2.new(1, -90, 1, 0), Position = UDim2.fromOffset(12, 0), BackgroundTransparency = 1,
+    Text = "🥚 EGG FINDER ULTIMATE", TextColor3 = GOLD, Font = Enum.Font.GothamBold, TextSize = 16,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, titleBar)
+
+local function smallBtn(text, xOff, color)
+    return new("TextButton", {
+        Size = UDim2.fromOffset(32, 26), Position = UDim2.new(1, xOff, 0, 6), BackgroundColor3 = color,
+        Text = text, TextColor3 = Color3.new(0, 0, 0), Font = Enum.Font.GothamBold, TextSize = 16, AutoButtonColor = true,
+    }, titleBar)
+end
+local btnMin   = smallBtn("–", -74, GOLD)
+local btnClose = smallBtn("X", -38, Color3.fromRGB(220, 70, 70))
+new("UICorner", { CornerRadius = UDim.new(0, 6) }, btnMin)
+new("UICorner", { CornerRadius = UDim.new(0, 6) }, btnClose)
+
+local body = new("Frame", { Size = UDim2.new(1, 0, 1, -38), Position = UDim2.fromOffset(0, 38), BackgroundTransparency = 1 }, main)
+
+-- Controls
+local controls = new("Frame", { Size = UDim2.new(1, -20, 0, 34), Position = UDim2.fromOffset(10, 8), BackgroundTransparency = 1 }, body)
+new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6) }, controls)
+
+local function ctrlBtn(text, width)
+    local b = new("TextButton", {
+        Size = UDim2.fromOffset(width, 34), BackgroundColor3 = DARK2, Text = text, TextColor3 = GOLD,
+        Font = Enum.Font.GothamBold, TextSize = 12, AutoButtonColor = true,
+    }, controls)
+    new("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
+    new("UIStroke", { Color = GOLD, Thickness = 1 }, b)
+    return b
+end
+local btnRefresh = ctrlBtn("REFRESH", 88)
+local btnAuto    = ctrlBtn("AUTO SCAN", 96)
+local btnHop     = ctrlBtn("HOP SCAN", 90)
+local btnStop    = ctrlBtn("STOP", 70)
+local btnDiag    = ctrlBtn("DIAG", 60)
+
+local statusLbl = new("TextLabel", {
+    Size = UDim2.new(1, -20, 0, 34), Position = UDim2.fromOffset(10, 48), BackgroundTransparency = 1,
+    Text = "جاهز.", TextColor3 = Color3.fromRGB(200, 200, 200), Font = Enum.Font.Gotham, TextSize = 12,
+    TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+}, body)
+
+local scroll = new("ScrollingFrame", {
+    Size = UDim2.new(1, -20, 1, -96), Position = UDim2.fromOffset(10, 86), BackgroundColor3 = DARK2,
+    BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = GOLD, CanvasSize = UDim2.new(0, 0, 0, 0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, body)
+new("UICorner", { CornerRadius = UDim.new(0, 8) }, scroll)
+new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, scroll)
+new("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 8) }, scroll)
+
+local rows = {}
+local joinHandler -- يُعرَّف لاحقاً
+
+for i = 1, CONFIG.TOP_N do
+    local r = new("Frame", { Size = UDim2.new(1, 0, 0, 44), BackgroundColor3 = DARK, BorderSizePixel = 0, LayoutOrder = i, Visible = false }, scroll)
+    new("UICorner", { CornerRadius = UDim.new(0, 6) }, r)
+    local rank = new("TextLabel", { Size = UDim2.fromOffset(30, 44), BackgroundTransparency = 1, Text = "#" .. i, TextColor3 = GOLD, Font = Enum.Font.GothamBold, TextSize = 14 }, r)
+    local info = new("TextLabel", {
+        Size = UDim2.fromOffset(190, 44), Position = UDim2.fromOffset(32, 0), BackgroundTransparency = 1, Text = "",
+        TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.Gotham, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left, TextWrapped = true,
+    }, r)
+    local val = new("TextLabel", {
+        Size = UDim2.fromOffset(78, 44), Position = UDim2.fromOffset(224, 0), BackgroundTransparency = 1, Text = "",
+        TextColor3 = GOLD, Font = Enum.Font.GothamBold, TextSize = 13, TextScaled = true,
+    }, r)
+    local pl = new("TextLabel", {
+        Size = UDim2.fromOffset(52, 44), Position = UDim2.fromOffset(302, 0), BackgroundTransparency = 1, Text = "",
+        TextColor3 = Color3.fromRGB(190, 190, 190), Font = Enum.Font.Gotham, TextSize = 11,
+    }, r)
+    local join = new("TextButton", {
+        Size = UDim2.fromOffset(56, 28), Position = UDim2.fromOffset(354, 8), BackgroundColor3 = GOLD, Text = "JOIN",
+        TextColor3 = Color3.new(0, 0, 0), Font = Enum.Font.GothamBold, TextSize = 12,
+    }, r)
+    new("UICorner", { CornerRadius = UDim.new(0, 6) }, join)
+    rows[i] = { frame = r, info = info, val = val, pl = pl, join = join, serverId = nil }
+    join.MouseButton1Click:Connect(function()
+        if rows[i].serverId then joinHandler(rows[i].serverId) end
+    end)
+end
+
+local emptyLbl = new("TextLabel", {
+    Size = UDim2.new(1, -10, 0, 80), BackgroundTransparency = 1, Text = "",
+    TextColor3 = Color3.fromRGB(170, 170, 170), Font = Enum.Font.Gotham, TextSize = 12, TextWrapped = true, LayoutOrder = 0,
+}, scroll)
+
+local function setStatus(txt, color)
+    statusLbl.Text = txt
+    statusLbl.TextColor3 = color or Color3.fromRGB(200, 200, 200)
+end
+
+local function updateButtons()
+    btnAuto.BackgroundColor3 = state.auto and GOLD or DARK2
+    btnAuto.TextColor3 = state.auto and Color3.new(0, 0, 0) or GOLD
+    btnHop.BackgroundColor3 = state.hop and GOLD or DARK2
+    btnHop.TextColor3 = state.hop and Color3.new(0, 0, 0) or GOLD
+end
+
+local function render()
+    local top = buildTop()
+    for i, row in ipairs(rows) do
+        local e = top[i]
+        row.frame.Visible = e ~= nil
+        row.serverId = e and e.id or nil
+        if e then
+            if e.value then
+                row.info.Text = ("%s\nID: %s…  (قبل %dد)"):format(e.name, e.id:sub(1, 8), math.floor(e.age / 60))
+                row.val.Text = formatNumber(e.value) .. (e.unit or "")
+            else
+                row.info.Text = ("غير مفحوص\nID: %s…"):format(e.id:sub(1, 8))
+                row.val.Text = "؟"
+            end
+            row.pl.Text = e.players and ("👥 %d/%d"):format(e.players, e.max or 0) or "👥 ?"
+        end
+    end
+    if #top == 0 then
+        emptyLbl.Visible = true
+        emptyLbl.Text = "لا توجد سيرفرات مفحوصة بعد.\nأسعار البيض تُقرأ فقط من السيرفر الذي تكون فيه، فشغّل HOP SCAN لتجميع نتائج حقيقية."
+    else
+        emptyLbl.Visible = false
+    end
+end
+
+----------------------------------------------------------------
+-- SEARCH LOGIC
+----------------------------------------------------------------
+local function doSearch()
+    if state.fetching then return end -- منع تداخل عمليات البحث
+    state.fetching = true
+    setStatus("🔍 جاري البحث عن السيرفرات العامة...", GOLD)
+    local n, err = fetchServers(CONFIG.SCAN_SECONDS)
+    if err == "RATE_LIMIT" then
+        setStatus("⚠️ Roblox حدّت الطلبات (429). سأنتظر قبل المحاولة التالية.", Color3.fromRGB(255, 150, 80))
+    elseif n == 0 then
+        setStatus("⚠️ تعذّر جلب السيرفرات: " .. tostring(err), Color3.fromRGB(255, 120, 120))
+    else
+        setStatus(("✅ تم جلب %d سيرفر. الترتيب أدناه يعتمد فقط على سيرفرات سبق فحص بيضها."):format(n))
+    end
+    render()
+    state.fetching = false
+end
+
+local function startAuto()
+    if state.auto then return end
+    state.auto = true
+    updateButtons()
+    task.spawn(function()
+        while state.auto and not state.destroyed do
+            doSearch()
+            for _ = 1, CONFIG.WAIT_SECONDS * 4 do
+                if not state.auto or state.destroyed then break end
+                task.wait(0.25)
+            end
+        end
+    end)
+end
+
+local function stopAll()
+    state.auto = false
+    if state.hop then state.hop = false saveData() end
+    updateButtons()
+    setStatus("⏹ تم الإيقاف.")
+end
+
+----------------------------------------------------------------
+-- JOIN
+----------------------------------------------------------------
+local joining = false
+joinHandler = function(serverId)
+    if joining then return end
+    if serverId == game.JobId then
+        setStatus("أنت بالفعل داخل هذا السيرفر.")
+        return
+    end
+    joining = true
+    setStatus("🚀 جاري الانتقال إلى السيرفر " .. serverId:sub(1, 8) .. "…", GOLD)
+    local ok, err = pcall(function()
+        TeleportService:TeleportToPlaceInstance(game.PlaceId, serverId, LP)
+    end)
+    if not ok then
+        setStatus("❌ فشل الانضمام: " .. tostring(err), Color3.fromRGB(255, 120, 120))
+    end
+    task.delay(15, function() joining = false end)
+end
+
+local tpFailConn = TeleportService.TeleportInitFailed:Connect(function(_, result, msg)
+    joining = false
+    local reason = tostring(result)
+    if result == Enum.TeleportResult.GameFull then reason = "السيرفر ممتلئ"
+    elseif result == Enum.TeleportResult.GameEnded then reason = "السيرفر أُغلق" end
+    setStatus("❌ فشل الانتقال: " .. reason .. " — " .. tostring(msg), Color3.fromRGB(255, 120, 120))
+end)
+
+----------------------------------------------------------------
+-- HOP SCAN (يفحص بيض كل سيرفر يدخله ثم ينتقل للتالي)
+----------------------------------------------------------------
+local function hopToNext()
+    if not hasQTP then setStatus("❌ executor لا يدعم queue_on_teleport.", Color3.fromRGB(255, 120, 120)) return false end
+    if not (hasFS and isfile(CONFIG.SCRIPT_FILE)) then
+        setStatus("❌ احفظ السكربت في workspace باسم " .. CONFIG.SCRIPT_FILE .. " ليعمل HOP SCAN.", Color3.fromRGB(255, 120, 120))
+        return false
+    end
+    local n = fetchServers(CONFIG.SCAN_SECONDS)
+    if n == 0 then setStatus("⚠️ لا توجد قائمة سيرفرات للانتقال.", Color3.fromRGB(255, 150, 80)) return false end
+
+    local cands = {}
+    for id, s in pairs(state.servers) do
+        if id ~= game.JobId and not data.visited[id] and s.playing < s.maxPlayers then
+            cands[#cands + 1] = id
+        end
+    end
+    if #cands == 0 then
+        data.visited = {} -- ابدأ دورة جديدة
+        saveData()
+        setStatus("انتهت الدورة: كل السيرفرات المتاحة فُحصت. سأبدأ دورة جديدة.")
+        return false
+    end
+
+    queue_on_teleport(('loadstring(readfile("%s"))()'):format(CONFIG.SCRIPT_FILE))
+    for attempt = 1, math.min(CONFIG.HOP_RETRIES, #cands) do
+        local id = cands[math.random(#cands)]
+        data.visited[id] = os.time()
+        saveData()
+        setStatus(("🚀 HOP: انتقال إلى %s… (محاولة %d)"):format(id:sub(1, 8), attempt), GOLD)
+        local ok = pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, id, LP) end)
+        if ok then task.wait(12) end -- إن نجح الانتقال سيُعاد تشغيل السكربت هناك
+    end
+    return false
+end
+
+local function runHopStep()
+    setStatus("⏳ انتظار تحميل السيرفر قبل فحص البيض...", GOLD)
+    if not game:IsLoaded() then game.Loaded:Wait() end
+    task.wait(CONFIG.HOP_SETTLE)
+    if not state.hop then return end
+    local rec, err = recordCurrentServer()
+    if rec then
+        setStatus(("📌 سُجّل: %s = %s (%d بيضة مقروءة)"):format(rec.name, formatNumber(rec.value), rec.eggs), GOLD)
+    else
+        setStatus("⚠️ " .. tostring(err))
+    end
+    render()
+    task.wait(2)
+    while state.hop and not state.destroyed do
+        if hopToNext() == false and state.hop then task.wait(CONFIG.WAIT_SECONDS) else break end
+    end
+end
+
+local function startHop()
+    if state.hop then return end
+    if not (hasFS and hasQTP and httpRequest) then
+        setStatus("❌ executor ينقصه: " .. (hasFS and "" or "ملفات ") .. (hasQTP and "" or "queue_on_teleport ") .. (httpRequest and "" or "request"), Color3.fromRGB(255, 120, 120))
+        return
+    end
+    state.hop = true
+    saveData()
+    updateButtons()
+    task.spawn(runHopStep)
+end
+
+----------------------------------------------------------------
+-- BUTTONS
+----------------------------------------------------------------
+btnRefresh.MouseButton1Click:Connect(function()
+    task.spawn(function()
+        if state.fetching then setStatus("بحث آخر قيد التنفيذ...") return end
+        doSearch()
+    end)
+end)
+btnAuto.MouseButton1Click:Connect(function() if state.auto then stopAll() else startAuto() end end)
+btnHop.MouseButton1Click:Connect(startHop)
+btnStop.MouseButton1Click:Connect(stopAll)
+
+-- DIAG: يفحص كل نقطة قد تفشل ويقول لك بالضبط أين المشكلة
+local function runDiag()
+    setStatus("🩺 جاري التشخيص...", GOLD)
+    local lines = {}
+    local function add(s) lines[#lines + 1] = s end
+    add(("request=%s | files=%s | queue_on_teleport=%s"):format(tostring(httpRequest ~= nil), tostring(hasFS), tostring(hasQTP)))
+    local apiTxt = "API: لا يوجد request"
+    if httpRequest then
+        local body, err = httpGetJson(("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=10"):format(game.PlaceId))
+        apiTxt = body and ("API: OK (" .. #(body.data or {}) .. " سيرفر)") or ("API: فشل - " .. tostring(err))
+    end
+    add(apiTxt)
+    local cands, readable, samples, c = 0, 0, {}, 0
+    for _, d in ipairs(workspace:GetDescendants()) do
+        c += 1
+        if c % 400 == 0 then task.wait() end
+        if (d:IsA("Model") or d:IsA("BasePart") or d:IsA("Tool")) and d.Name:lower():find(CONFIG.EGG_NAME_PATTERN, 1, true) then
+            cands += 1
+            local v = readEggValue(d)
+            if v then readable += 1 end
+            if #samples < 6 then
+                local attrs = {}
+                for k in pairs(d:GetAttributes()) do attrs[#attrs + 1] = k end
+                samples[#samples + 1] = ("%s | attrs: %s | value: %s"):format(d:GetFullName(), table.concat(attrs, ","), tostring(v))
+            end
+        end
+    end
+    add(("بيض بالاسم: %d | بقيمة مقروءة: %d"):format(cands, readable))
+    for _, s in ipairs(samples) do add(s) end
+    local tn, tv, tc = scanTextEggs()
+    add(("بيض من النصوص (لوحات السعر): %d | أغلى: %s = %s"):format(tc, tostring(tn), formatNumber(tv)))
+    local inn, inv, inc = scanIncomeLabels()
+    add(("لوحات $/s: %d | أغلى: %s = %s/s"):format(inc, tostring(inn), formatNumber(inv)))
+    cands = cands + tc + inc
+    readable = readable + inc
+    readable = readable + tc
+    local report = table.concat(lines, "\n")
+    print("[EggFinder DIAG]\n" .. report)
+    if hasFS then pcall(writefile, "EggFinder_diag.txt", report) end
+    local copied = false
+    if typeof(setclipboard) == "function" then copied = pcall(setclipboard, report) end
+    if copied then report = report .. "\n(تم نسخ التقرير — الصقه في المحادثة)" end
+    setStatus(("request %s | ملفات %s | hop %s | %s | بيض %d (مقروء %d) — التفاصيل في F9 وملف EggFinder_diag.txt")
+        :format(httpRequest and "✓" or "✗", hasFS and "✓" or "✗", hasQTP and "✓" or "✗", apiTxt, cands, readable),
+        (cands > 0 and readable == 0) and Color3.fromRGB(255, 150, 80) or GOLD)
+end
+btnDiag.MouseButton1Click:Connect(function() task.spawn(runDiag) end)
+
+local minimized = false
+btnMin.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    body.Visible = not minimized
+    main.Size = minimized and UDim2.fromOffset(470, 38) or UDim2.fromOffset(470, 470)
+end)
+
+local function destroy()
+    state.destroyed, state.auto, state.hop = true, false, false
+    saveData() -- يحفظ hop=false حتى لا يستأنف التنقل بعد الإغلاق
+    if tpFailConn then tpFailConn:Disconnect() end
+    gui:Destroy()
+end
+btnClose.MouseButton1Click:Connect(destroy)
+if getgenv then getgenv().EggFinderUltimate = { Destroy = destroy } end
+
+-- سحب النافذة
+do
+    local dragging, dragStart, startPos
+    titleBar.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            dragging, dragStart, startPos = true, i.Position, main.Position
+            i.Changed:Connect(function() if i.UserInputState == Enum.UserInputState.End then dragging = false end end)
+        end
+    end)
+    UIS.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - dragStart
+            main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end)
+end
+
+----------------------------------------------------------------
+-- INIT
+----------------------------------------------------------------
+loadData()
+state.hop = data.hop
+updateButtons()
+render()
+task.spawn(doSearch) -- جلب قائمة السيرفرات تلقائياً عند التشغيل
+
+if not httpRequest then
+    setStatus("❌ هذا الـ executor لا يوفّر request — لن يعمل جلب السيرفرات.", Color3.fromRGB(255, 120, 120))
+elseif not hasFS then
+    setStatus("⚠️ لا يوجد دعم للملفات: لن تُحفظ النتائج بين السيرفرات (HOP SCAN معطّل).", Color3.fromRGB(255, 150, 80))
+end
+
+if state.hop then
+    task.spawn(runHopStep) -- استكمال HOP SCAN بعد الانتقال
+else
+    task.spawn(function() -- فحص السيرفر الحالي مرة واحدة حتى لا تبقى القائمة فارغة
+        if not game:IsLoaded() then game.Loaded:Wait() end
+        task.wait(3)
+        local rec = recordCurrentServer()
+        if rec and not state.destroyed then
+            render()
+            setStatus(("📌 السيرفر الحالي: %s = %s"):format(rec.name, formatNumber(rec.value)), GOLD)
+        end
+    end)
+end
+
+]==]
+
+local function notify(msg)
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification", {
+            Title = "EggFinder خطأ", Text = tostring(msg):sub(1, 220), Duration = 20,
+        })
+    end)
+end
+
+pcall(function() if writefile then writefile("EggFinder.lua", SRC) end end)
+
+local fn, cerr = loadstring(SRC)
+if not fn then notify("Compile: " .. tostring(cerr)) return end
+local ok, err = pcall(fn)
+if not ok then notify(err) end
